@@ -13,7 +13,11 @@
   <div id="app" class="max-w-xl mx-auto min-h-screen flex flex-col"></div>
 
   <script type="module">
-    const MODEL_NAME = 'gemini-3.5-flash-lite';
+    const MODEL_CANDIDATES = [
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash'
+    ];
     const USERS_STORAGE = 'cramly_users_v1';
     const CURRENT_USER_STORAGE = 'cramly_current_user_v1';
 
@@ -117,8 +121,8 @@
       return btoa(unescape(encodeURIComponent(str)));
     }
 
-    function getGeminiUrl() {
-      return `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(state.apiKey.trim())}`;
+    function getGeminiUrl(modelName) {
+      return `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(state.apiKey.trim())}`;
     }
 
     function renderMathInApp() {
@@ -232,7 +236,41 @@
       return true;
     }
 
-    async function callGemini(chatHistory, modeObj, retryCount = 0) {
+    async function requestGeminiRaw(payload, retryCount = 0) {
+      let lastErr = 'Lỗi không xác định';
+      for (const modelName of MODEL_CANDIDATES) {
+        try {
+          const res = await fetch(getGeminiUrl(modelName), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if (res.ok && !data?.error) {
+            return { ok: true, data };
+          }
+          const errMsg = data?.error?.message || `HTTP ${res.status}`;
+          lastErr = errMsg;
+          const lower = errMsg.toLowerCase();
+          if (lower.includes('high demand') && retryCount < 1) {
+            await sleep(1200);
+            return await requestGeminiRaw(payload, retryCount + 1);
+          }
+          const shouldFallback =
+            lower.includes('no longer available') ||
+            lower.includes('not found') ||
+            lower.includes('not supported');
+          if (!shouldFallback) {
+            return { ok: false, error: errMsg };
+          }
+        } catch (err) {
+          lastErr = err?.message || String(err);
+        }
+      }
+      return { ok: false, error: lastErr };
+    }
+
+    async function callGemini(chatHistory, modeObj) {
       if (!ensureApiKey()) return 'Vui lòng nhập Gemini API Key trước nhé.';
 
       const systemPrompt = `Bạn là trợ lý học tập Gen Z tên Cramly. Nhiệm vụ: gỡ rối khi học sinh không hiểu bài.
@@ -254,28 +292,13 @@ Nguyên tắc bắt buộc:
         return { role: msg.role === 'ai' ? 'model' : 'user', parts };
       });
 
-      try {
-        const res = await fetch(getGeminiUrl(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemPrompt }] },
-            contents
-          })
-        });
-        const data = await res.json();
-        if (!res.ok || data?.error) {
-          const errMsg = data?.error?.message || `HTTP ${res.status}`;
-          if (errMsg.toLowerCase().includes('high demand') && retryCount < 2) {
-            await sleep(1500);
-            return await callGemini(chatHistory, modeObj, retryCount + 1);
-          }
-          return 'Lỗi API: ' + errMsg;
-        }
-        return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Mạng hơi lag, bạn thử lại nhé!';
-      } catch (err) {
-        return 'Lỗi kết nối: ' + (err?.message || String(err));
-      }
+      const result = await requestGeminiRaw({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents
+      });
+
+      if (!result.ok) return 'Lỗi API: ' + result.error;
+      return result.data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Mạng hơi lag, bạn thử lại nhé!';
     }
 
     function handleImageUpload(e) {
@@ -347,14 +370,11 @@ Nguyên tắc bắt buộc:
 
 ${convo}`;
 
-        const res = await fetch(getGeminiUrl(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] })
+        const result = await requestGeminiRaw({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }]
         });
-        const data = await res.json();
         const summary =
-          data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+          (result.ok && result.data?.candidates?.[0]?.content?.parts?.[0]?.text) ||
           state.messages[state.messages.length - 1].text;
 
         const newItem = {
@@ -537,7 +557,7 @@ ${convo}`;
             ` : state.blindSpots.map((item) => `
               <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
                 <div class="flex justify-between text-xs mb-1.5">
-                  <span class="text-indigo-600 font-semibold">${escapeHtml(item.mode)} •${escapeHtml(item.createdAt)}</span>
+                  <span class="text-indigo-600 font-semibold">${escapeHtml(item.mode)} • ${escapeHtml(item.createdAt)}</span>
                   <button data-action="delete-blindspot" data-id="${item.id}" class="text-red-500 font-semibold">Xóa</button>
                 </div>
                 <div class="font-bold text-sm text-slate-900 mb-1.5">${escapeHtml(item.topic)}</div>
@@ -617,4 +637,21 @@ ${convo}`;
           else if (action === 'close-api') { state.showApiModal = false; render(); }
           else if (action === 'save-api') saveApiKey();
           else if (action === 'go-blindspots') { state.screen = 'blindspots'; render(); }
-          else
+          else if (action === 'go-home') { state.screen = 'home'; render(); }
+          else if (action === 'exit-chat') { state.screen = 'home'; state.messages = []; render(); }
+          else if (action === 'fill-example') {
+            state.problemText = 'Đạo hàm của $y = \\sin(3x^2 + 1)$ tại sao lại nhân thêm $6x$ vậy?';
+            render();
+          } else if (action === 'clear-image') { state.imageData = null; render(); }
+          else if (action === 'start-mode') startSession(el.dataset.mode);
+          else if (action === 'send-chat') sendChatMessage();
+          else if (action === 'save-blindspot') saveBlindSpot();
+          else if (action === 'delete-blindspot') deleteBlindSpot(el.dataset.id);
+        });
+      });
+    }
+
+    render();
+  </script>
+</body>
+</html>
