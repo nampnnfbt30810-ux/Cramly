@@ -14,8 +14,8 @@
 
   <script type="module">
     const MODEL_NAME = 'gemini-2.5-flash';
-    const API_KEY_STORAGE = 'cramly_gemini_api_key_v1';
-    const BLIND_SPOTS_STORAGE = 'cramly_web_blind_spots_v1';
+    const USERS_STORAGE = 'cramly_users_v1';
+    const CURRENT_USER_STORAGE = 'cramly_current_user_v1';
 
     const MODES = [
       {
@@ -58,9 +58,43 @@
       } catch {}
     }
 
+    function loadUsers() {
+      try {
+        return JSON.parse(safeGet(USERS_STORAGE, '{}')) || {};
+      } catch {
+        return {};
+      }
+    }
+
+    function saveUsers(users) {
+      safeSet(USERS_STORAGE, JSON.stringify(users));
+    }
+
+    function userStorageKey(username, suffix) {
+      return `cramly_u_${encodeURIComponent(username)}_${suffix}_v1`;
+    }
+
+    function loadUserData(username) {
+      if (!username) return { apiKey: '', blindSpots: [] };
+      const apiKey = safeGet(userStorageKey(username, 'api_key'), '');
+      let blindSpots = [];
+      try {
+        blindSpots = JSON.parse(safeGet(userStorageKey(username, 'blind_spots'), '[]')) || [];
+      } catch {
+        blindSpots = [];
+      }
+      return { apiKey, blindSpots };
+    }
+
+    const savedUser = safeGet(CURRENT_USER_STORAGE, '');
+    const initialData = loadUserData(savedUser);
+
     const state = {
-      screen: 'home', // 'home' | 'chat' | 'blindspots'
-      apiKey: safeGet(API_KEY_STORAGE, ''),
+      screen: savedUser ? 'home' : 'auth', // 'auth' | 'home' | 'chat' | 'blindspots'
+      authTab: 'login', // 'login' | 'register'
+      authError: '',
+      currentUser: savedUser,
+      apiKey: initialData.apiKey,
       showApiModal: false,
       problemText: '',
       imageData: null, // { dataUrl, base64, mimeType }
@@ -68,16 +102,20 @@
       messages: [],
       loading: false,
       savingNote: false,
-      blindSpots: (() => {
-        try {
-          return JSON.parse(safeGet(BLIND_SPOTS_STORAGE, '[]'));
-        } catch {
-          return [];
-        }
-      })()
+      blindSpots: initialData.blindSpots
     };
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function hashPassword(str) {
+      if (window.crypto?.subtle) {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+        return Array.from(new Uint8Array(buf))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      }
+      return btoa(unescape(encodeURIComponent(str)));
+    }
 
     function getGeminiUrl() {
       return `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(state.apiKey.trim())}`;
@@ -105,15 +143,81 @@
         .replace(/\n/g, '<br/>');
     }
 
+    async function handleAuthSubmit(e) {
+      e.preventDefault();
+      state.authError = '';
+      const username = (document.getElementById('authUsername')?.value || '').trim().toLowerCase();
+      const password = document.getElementById('authPassword')?.value || '';
+
+      if (username.length < 3) {
+        state.authError = 'Tên đăng nhập phải có ít nhất 3 ký tự.';
+        render();
+        return;
+      }
+      if (password.length < 4) {
+        state.authError = 'Mật khẩu phải có ít nhất 4 ký tự.';
+        render();
+        return;
+      }
+
+      const users = loadUsers();
+      const passHash = await hashPassword(password);
+
+      if (state.authTab === 'register') {
+        if (users[username]) {
+          state.authError = 'Tên đăng nhập này đã tồn tại rồi!';
+          render();
+          return;
+        }
+        users[username] = { passwordHash: passHash, createdAt: new Date().toLocaleDateString('vi-VN') };
+        saveUsers(users);
+      } else {
+        if (!users[username] || users[username].passwordHash !== passHash) {
+          state.authError = 'Sai tên đăng nhập hoặc mật khẩu.';
+          render();
+          return;
+        }
+      }
+
+      state.currentUser = username;
+      safeSet(CURRENT_USER_STORAGE, username);
+      const data = loadUserData(username);
+      state.apiKey = data.apiKey;
+      state.blindSpots = data.blindSpots;
+      state.messages = [];
+      state.problemText = '';
+      state.imageData = null;
+      state.screen = 'home';
+      render();
+    }
+
+    function logout() {
+      state.currentUser = '';
+      try {
+        localStorage.removeItem(CURRENT_USER_STORAGE);
+      } catch {}
+      state.apiKey = '';
+      state.blindSpots = [];
+      state.messages = [];
+      state.problemText = '';
+      state.imageData = null;
+      state.showApiModal = false;
+      state.screen = 'auth';
+      render();
+    }
+
     function saveApiKey() {
       const input = document.getElementById('apiKeyInput');
       const key = (input?.value || '').trim();
       state.apiKey = key;
-      if (key) safeSet(API_KEY_STORAGE, key);
-      else {
-        try {
-          localStorage.removeItem(API_KEY_STORAGE);
-        } catch {}
+      if (state.currentUser) {
+        const storageKey = userStorageKey(state.currentUser, 'api_key');
+        if (key) safeSet(storageKey, key);
+        else {
+          try {
+            localStorage.removeItem(storageKey);
+          } catch {}
+        }
       }
       state.showApiModal = false;
       render();
@@ -261,8 +365,8 @@ ${convo}`;
           createdAt: new Date().toLocaleDateString('vi-VN')
         };
         state.blindSpots = [newItem, ...state.blindSpots];
-        safeSet(BLIND_SPOTS_STORAGE, JSON.stringify(state.blindSpots));
-        alert('Đã chốt vào Sổ tay Điểm mù! 🎯');
+        safeSet(userStorageKey(state.currentUser, 'blind_spots'), JSON.stringify(state.blindSpots));
+        alert('Đã chốt vào Sổ tay Điểm mù của ' + state.currentUser + '! 🎯');
       } catch {
         alert('Chưa lưu được, bạn thử bấm Chốt lại nhé.');
       } finally {
@@ -273,7 +377,7 @@ ${convo}`;
 
     function deleteBlindSpot(id) {
       state.blindSpots = state.blindSpots.filter((item) => item.id !== id);
-      safeSet(BLIND_SPOTS_STORAGE, JSON.stringify(state.blindSpots));
+      safeSet(userStorageKey(state.currentUser, 'blind_spots'), JSON.stringify(state.blindSpots));
       render();
     }
 
@@ -284,7 +388,7 @@ ${convo}`;
           <div class="bg-white rounded-2xl p-5 max-w-md w-full border border-slate-200 shadow-lg">
             <h2 class="font-extrabold text-base text-slate-900 mb-1">Cấu hình Gemini API Key</h2>
             <p class="text-xs text-slate-500 mb-3">
-              Key được lưu cục bộ trong <code>localStorage</code> của trình duyệt bạn, không nằm trong file GitHub.
+              Key được lưu riêng cho tài khoản <b>${escapeHtml(state.currentUser)}</b> trên trình duyệt này.
             </p>
             <input
               id="apiKeyInput"
@@ -305,20 +409,63 @@ ${convo}`;
     function render() {
       const app = document.getElementById('app');
 
-      if (state.screen === 'home') {
+      if (state.screen === 'auth') {
+        app.innerHTML = `
+          <div class="flex-1 flex flex-col justify-center p-6">
+            <div class="text-center mb-6">
+              <h1 class="text-3xl font-extrabold text-slate-900">Cramly ✨</h1>
+              <p class="text-sm text-slate-500 mt-1">Đăng nhập để lưu Sổ tay Điểm mù & kết quả học tập</p>
+            </div>
+
+            <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm">
+              <div class="flex bg-slate-100 p-1 rounded-xl mb-5">
+                <button data-action="tab-login" class="flex-1 py-2 rounded-lg text-xs font-bold transition ${state.authTab === 'login' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}">
+                  Đăng nhập
+                </button>
+                <button data-action="tab-register" class="flex-1 py-2 rounded-lg text-xs font-bold transition ${state.authTab === 'register' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}">
+                  Đăng ký
+                </button>
+              </div>
+
+              <form id="authForm" class="space-y-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Tên đăng nhập</label>
+                  <input id="authUsername" type="text" autocomplete="username" placeholder="ví dụ: nhatnam" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Mật khẩu</label>
+                  <input id="authPassword" type="password" autocomplete="current-password" placeholder="Ít nhất 4 ký tự" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+                </div>
+                ${state.authError ? `<div class="text-xs font-semibold text-red-600 bg-red-50 border border-red-100 px-3 py-2 rounded-xl">${escapeHtml(state.authError)}</div>` : ''}
+                <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm py-3 rounded-xl transition">
+                  ${state.authTab === 'login' ? 'Vào học ngay →' : 'Tạo tài khoản & Vào học'}
+                </button>
+              </form>
+
+              <p class="text-[11px] text-slate-400 text-center mt-4 leading-relaxed">
+                Tài khoản và kết quả được lưu cục bộ trên trình duyệt này (localStorage).
+              </p>
+            </div>
+          </div>
+        `;
+        document.getElementById('authForm')?.addEventListener('submit', handleAuthSubmit);
+      } else if (state.screen === 'home') {
         app.innerHTML = `
           <div class="p-5 flex-1">
-            <div class="flex items-center justify-between gap-2 mb-6 mt-2">
+            <div class="flex items-center justify-between gap-2 mb-4 mt-2">
               <div>
                 <h1 class="text-2xl font-extrabold text-slate-900">Cramly ✨</h1>
-                <p class="text-xs text-slate-500 mt-0.5">Gỡ rối từng bước — Không chép lời giải</p>
+                <p class="text-xs text-slate-500 mt-0.5">Xin chào, <b class="text-indigo-600">${escapeHtml(state.currentUser)}</b></p>
               </div>
-              <div class="flex gap-2">
+              <div class="flex gap-1.5">
                 <button data-action="open-api" class="bg-white border border-slate-200 text-slate-700 font-semibold text-xs px-3 py-2 rounded-full">
-                  ${state.apiKey ? '🔑 Đã có Key' : '🔑 Nhập Key'}
+                  ${state.apiKey ? '🔑 Key' : '🔑 Nhập Key'}
                 </button>
-                <button data-action="go-blindspots" class="bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-xs px-3.5 py-2 rounded-full">
+                <button data-action="go-blindspots" class="bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-xs px-3 py-2 rounded-full">
                   📌 (${state.blindSpots.length})
+                </button>
+                <button data-action="logout" class="bg-slate-100 hover:bg-red-50 hover:text-red-600 text-slate-600 font-semibold text-xs px-3 py-2 rounded-full">
+                  Thoát
                 </button>
               </div>
             </div>
@@ -376,7 +523,7 @@ ${convo}`;
           <div class="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between sticky top-0 z-10">
             <button data-action="go-home" class="text-lg font-bold text-slate-700 px-2">←</button>
             <div class="text-center">
-              <div class="font-extrabold text-sm text-slate-900">Sổ tay Điểm mù 📌</div>
+              <div class="font-extrabold text-sm text-slate-900">Sổ tay Điểm mù (${escapeHtml(state.currentUser)})</div>
               <div class="text-xs text-indigo-600 font-semibold">${state.blindSpots.length} lỗ hổng đã chốt</div>
             </div>
             <div class="w-8"></div>
@@ -390,7 +537,7 @@ ${convo}`;
             ` : state.blindSpots.map((item) => `
               <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
                 <div class="flex justify-between text-xs mb-1.5">
-                  <span class="text-indigo-600 font-semibold">${escapeHtml(item.mode)} • ${escapeHtml(item.createdAt)}</span>
+                  <span class="text-indigo-600 font-semibold">${escapeHtml(item.mode)} •${escapeHtml(item.createdAt)}</span>
                   <button data-action="delete-blindspot" data-id="${item.id}" class="text-red-500 font-semibold">Xóa</button>
                 </div>
                 <div class="font-bold text-sm text-slate-900 mb-1.5">${escapeHtml(item.topic)}</div>
@@ -463,25 +610,11 @@ ${convo}`;
       document.querySelectorAll('[data-action]').forEach((el) => {
         el.addEventListener('click', () => {
           const action = el.dataset.action;
-          if (action === 'open-api') { state.showApiModal = true; render(); }
+          if (action === 'tab-login') { state.authTab = 'login'; state.authError = ''; render(); }
+          else if (action === 'tab-register') { state.authTab = 'register'; state.authError = ''; render(); }
+          else if (action === 'logout') logout();
+          else if (action === 'open-api') { state.showApiModal = true; render(); }
           else if (action === 'close-api') { state.showApiModal = false; render(); }
           else if (action === 'save-api') saveApiKey();
           else if (action === 'go-blindspots') { state.screen = 'blindspots'; render(); }
-          else if (action === 'go-home') { state.screen = 'home'; render(); }
-          else if (action === 'exit-chat') { state.screen = 'home'; state.messages = []; render(); }
-          else if (action === 'fill-example') {
-            state.problemText = 'Đạo hàm của $y = \\sin(3x^2 + 1)$ tại sao lại nhân thêm $6x$ vậy?';
-            render();
-          } else if (action === 'clear-image') { state.imageData = null; render(); }
-          else if (action === 'start-mode') startSession(el.dataset.mode);
-          else if (action === 'send-chat') sendChatMessage();
-          else if (action === 'save-blindspot') saveBlindSpot();
-          else if (action === 'delete-blindspot') deleteBlindSpot(el.dataset.id);
-        });
-      });
-    }
-
-    render();
-  </script>
-</body>
-</html>
+          else
